@@ -4,6 +4,14 @@ A clean, compact, Apple/Linear-inspired LuCI theme and real-time Home dashboard 
 
 Designed to be lightweight enough for resource-constrained MIPS/ARM routers (tested on Xiaomi Mi Router 3 Pro / MT7621A) with **zero NAND flash wear** and full compatibility with standard LuCI subpages.
 
+## Screenshots
+
+### Light Mode
+![Home Dashboard - Light](docs/preview-light.png)
+
+### Dark Mode
+![Home Dashboard - Dark](docs/preview-dark.png)
+
 ## Features
 
 - **Compact Single-Screen Dashboard (`主页`)**:
