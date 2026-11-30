@@ -1,0 +1,331 @@
+'use strict';
+
+import { readfile, popen, glob } from 'fs';
+
+function trim(s) {
+	return s ? replace(s, /^\s+|\s+$/g, '') : '';
+}
+
+function readNum(path) {
+	let v = trim(readfile(path));
+	return v ? +v : 0;
+}
+
+function runCmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all');
+	p.close();
+	return out || '';
+}
+
+function getWanInfo() {
+	let dev = 'pppoe-wan';
+	if (!readfile('/sys/class/net/pppoe-wan/operstate')) dev = 'wan';
+
+	let ip4Out = trim(runCmd(`ip -4 addr show dev ${dev} 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}'`));
+	let gwOut = trim(runCmd(`ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}'`));
+	if (!gwOut) {
+		gwOut = trim(runCmd(`ip -4 addr show dev ${dev} 2>/dev/null | awk '/peer /{split($4,a,"/"); print a[1]; exit}'`));
+	}
+	let ip6Prefix = trim(runCmd("ip -6 addr show dev br-lan scope global 2>/dev/null | awk '/inet6/{print $2; exit}'"));
+	let proto = trim(runCmd('uci -q get network.wan.proto')) || 'pppoe';
+	let rx = readNum(`/sys/class/net/${dev}/statistics/rx_bytes`);
+	let tx = readNum(`/sys/class/net/${dev}/statistics/tx_bytes`);
+	let aghRunning = trim(runCmd('pidof AdGuardHome 2>/dev/null')) != '';
+
+	return {
+		proto: proto,
+		up: ip4Out != '',
+		device: dev,
+		ip4: ip4Out || '-',
+		gateway: gwOut || '-',
+		ip6_prefix: ip6Prefix || '-',
+		dns_label: aghRunning ? 'AdGuard Home (:5335)' : 'dnsmasq (:53)',
+		rx_bytes: rx,
+		tx_bytes: tx
+	};
+}
+
+function getTemps() {
+	let list = [];
+	let files = glob('/sys/class/hwmon/hwmon*/temp*_input') || [];
+	for (let f in files) {
+		let raw = readNum(f);
+		if (raw <= 0) continue;
+		let dir = replace(f, /\/[^\/]+$/, '');
+		let name = trim(readfile(`${dir}/name`)) || 'sensor';
+		let label = name;
+		if (name == 'mt7615_phy0') label = '2.4G 芯片';
+		else if (name == 'mt7615_phy1') label = '5G 芯片';
+		push(list, { label: label, temp_c: raw / 1000.0 });
+	}
+	return list;
+}
+
+function getPorts() {
+	let names = [
+		{ id: 'wan', label: 'WAN', type: 'eth' },
+		{ id: 'lan1', label: 'LAN1', type: 'eth' },
+		{ id: 'lan2', label: 'LAN2', type: 'eth' },
+		{ id: 'lan3', label: 'LAN3', type: 'eth' }
+	];
+	let res = [];
+	for (let n in names) {
+		let st = trim(readfile(`/sys/class/net/${n.id}/operstate`));
+		let spd = readNum(`/sys/class/net/${n.id}/speed`);
+		let up = (st == 'up');
+		push(res, {
+			name: n.label,
+			up: up,
+			speed: up && spd > 0 ? (spd >= 1000 ? `${spd / 1000}G` : `${spd}M`) : '未连接',
+			type: n.type
+		});
+	}
+	let usbDevs = glob('/sys/bus/usb/devices/[0-9]-[0-9]') || [];
+	push(res, {
+		name: 'USB 3.0',
+		up: length(usbDevs) > 0,
+		speed: length(usbDevs) > 0 ? `${length(usbDevs)} 设备` : '未连接',
+		type: 'usb'
+	});
+	return res;
+}
+
+function parseWifiAssoc(dev) {
+	let out = runCmd(`iwinfo ${dev} assoclist 2>/dev/null`);
+	let map = {};
+	for (let line in split(out, '\n')) {
+		let m = match(line, /^([0-9A-Fa-f:]{17})\s+(-?\d+)\s+dBm/);
+		if (m) {
+			map[lc(m[1])] = +m[2];
+		}
+	}
+	return map;
+}
+
+function getWireless(assoc5, assoc24) {
+	let radios = [
+		{ dev: 'phy1-ap0', band: '5G', fallbackMode: 'Wi-Fi 5', assoc: assoc5 },
+		{ dev: 'phy0-ap0', band: '2.4G', fallbackMode: 'Wi-Fi 4', assoc: assoc24 }
+	];
+	let res = [];
+	for (let r in radios) {
+		let info = runCmd(`iwinfo ${r.dev} info 2>/dev/null`);
+		if (!trim(info)) continue;
+		let mSsid = match(info, /ESSID:\s*"([^"]*)"/);
+		let mCh = match(info, /Channel:\s*(\d+)/);
+		let mHt = match(info, /HT Mode:\s*(\S+)/);
+		let mEnc = match(info, /Encryption:\s*([^\n]+)/);
+		let ht = mHt ? mHt[1] : '';
+		let width = '20 MHz';
+		if (index(ht, '160') >= 0) width = '160 MHz';
+		else if (index(ht, '80') >= 0) width = '80 MHz';
+		else if (index(ht, '40') >= 0) width = '40 MHz';
+		let encRaw = mEnc ? mEnc[1] : 'WPA2';
+		let enc = 'WPA2';
+		if (index(encRaw, 'WPA3') >= 0) enc = 'WPA3';
+		else if (index(encRaw, 'none') >= 0) enc = '开放';
+		push(res, {
+			band: r.band,
+			device: r.dev,
+			ssid: mSsid ? mSsid[1] : '-',
+			channel: mCh ? +mCh[1] : 0,
+			width: width,
+			mode: r.fallbackMode,
+			encryption: enc,
+			clients: length(keys(r.assoc))
+		});
+	}
+	return res;
+}
+
+function getClients(assoc5, assoc24) {
+	let wifiMap = {};
+	for (let mac, sig in assoc5) wifiMap[mac] = { band: '5 GHz', signal: sig };
+	for (let mac, sig in assoc24) wifiMap[mac] = { band: '2.4 GHz', signal: sig };
+
+	let arpOnline = {};
+	let neighOut = runCmd('ip -4 neigh show dev br-lan 2>/dev/null');
+	for (let line in split(neighOut, '\n')) {
+		let m = match(line, /^(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s+(\S+)/);
+		if (m) {
+			let st = m[3];
+			arpOnline[lc(m[2])] = {
+				ip: m[1],
+				reachable: (st == 'REACHABLE' || st == 'DELAY' || st == 'PROBE' || st == 'STALE')
+			};
+		}
+	}
+
+	let seen = {};
+	let clients = [];
+	let leases = readfile('/tmp/dhcp.leases') || '';
+	for (let line in split(leases, '\n')) {
+		let parts = split(trim(line), /\s+/);
+		if (length(parts) < 4) continue;
+		let mac = lc(parts[1]);
+		let ip = parts[2];
+		let host = (parts[3] && parts[3] != '*') ? parts[3] : ip;
+		seen[mac] = true;
+		let wf = wifiMap[mac];
+		let arp = arpOnline[mac];
+		let online = wf ? true : (arp ? arp.reachable : false);
+		push(clients, {
+			name: host,
+			ip: ip,
+			mac: mac,
+			conn: wf ? wf.band : '有线',
+			detail: wf ? `${wf.signal} dBm` : (online ? '有线活跃' : '已离线'),
+			online: online
+		});
+	}
+
+	for (let mac, arp in arpOnline) {
+		if (seen[mac] || !arp.reachable) continue;
+		let wf = wifiMap[mac];
+		push(clients, {
+			name: arp.ip,
+			ip: arp.ip,
+			mac: mac,
+			conn: wf ? wf.band : '有线',
+			detail: wf ? `${wf.signal} dBm` : '有线活跃',
+			online: true
+		});
+	}
+	return clients;
+}
+
+function getFeatures() {
+	let fw = trim(runCmd('uci -q get firewall.@defaults[0].flow_offloading'));
+	let fc = trim(runCmd('uci -q get firewall.@defaults[0].fullcone'));
+	let cc = trim(readfile('/proc/sys/net/ipv4/tcp_congestion_control'));
+	let sqmEn = trim(runCmd('uci -q get sqm.@queue[0].enabled'));
+	let sqmUp = trim(runCmd('uci -q get sqm.@queue[0].upload'));
+	return {
+		flow_offloading: fw == '1',
+		fullcone: fc == '1',
+		congestion: cc || 'cubic',
+		sqm_enabled: sqmEn == '1',
+		sqm_upload_m: sqmUp ? int(+sqmUp / 1000) : 0
+	};
+}
+
+const methods = {
+	status: {
+		call: function() {
+			let model = trim(readfile('/tmp/sysinfo/model')) || 'Xiaomi Mi Router 3 Pro';
+			let hostname = trim(readfile('/proc/sys/kernel/hostname')) || 'ImmortalWrt';
+			let osRel = readfile('/etc/os-release') || '';
+			let mRel = match(osRel, /PRETTY_NAME="([^"]+)"/);
+			let release = mRel ? mRel[1] : 'ImmortalWrt';
+
+			let upParts = split(trim(readfile('/proc/uptime') || '0'), /\s+/);
+			let uptime = upParts[0] ? int(+upParts[0]) : 0;
+			let loadParts = split(trim(readfile('/proc/loadavg') || '0'), /\s+/);
+			let load1 = loadParts[0] ? +loadParts[0] : 0;
+
+			let statLine = split(readfile('/proc/stat') || '', '\n')[0] || '';
+			let p = split(trim(statLine), /\s+/);
+			let ticks = [];
+			for (let i = 1; i < length(p) && i <= 8; i++) push(ticks, +p[i]);
+			let cores = +trim(runCmd('grep -c ^processor /proc/cpuinfo')) || 4;
+
+			// Memory from /proc/meminfo
+			let meminfo = readfile('/proc/meminfo') || '';
+			let mTot = match(meminfo, /MemTotal:\s+(\d+)/);
+			let mAvail = match(meminfo, /MemAvailable:\s+(\d+)/);
+			let memTotal = mTot ? +mTot[1] : 0;
+			let memAvail = mAvail ? +mAvail[1] : 0;
+			let memUsed = memTotal > memAvail ? (memTotal - memAvail) : 0;
+
+			// Overlay storage
+			let dfLine = trim(runCmd('df -k /overlay | tail -n 1'));
+			let dfp = split(dfLine, /\s+/);
+			let stTotal = length(dfp) >= 4 ? +dfp[1] : 0;
+			let stUsed = length(dfp) >= 4 ? +dfp[2] : 0;
+			let stAvail = length(dfp) >= 4 ? +dfp[3] : 0;
+
+			let assoc5 = parseWifiAssoc('phy1-ap0');
+			let assoc24 = parseWifiAssoc('phy0-ap0');
+
+			return {
+				board: {
+					model: model,
+					hostname: hostname,
+					release: release,
+					uptime: uptime,
+					load: load1,
+					cpu_ticks: ticks,
+					cpu_cores: cores
+				},
+				memory: { total_kb: memTotal, used_kb: memUsed, avail_kb: memAvail },
+				storage: { total_kb: stTotal, used_kb: stUsed, avail_kb: stAvail },
+				conntrack: {
+					count: readNum('/proc/sys/net/netfilter/nf_conntrack_count'),
+					max: readNum('/proc/sys/net/netfilter/nf_conntrack_max') || 56320
+				},
+				wan: getWanInfo(),
+				temps: getTemps(),
+				features: getFeatures(),
+				wireless: getWireless(assoc5, assoc24),
+				ports: getPorts(),
+				clients: getClients(assoc5, assoc24)
+			};
+		}
+	},
+
+	history: {
+		call: function() {
+			let parseFile = function(path) {
+				let out = [];
+				let content = readfile(path);
+				if (!content) return out;
+				for (let line in split(content, '\n')) {
+					let p = split(trim(line), ',');
+					if (length(p) == 3) {
+						push(out, { t: +p[0], rx: +p[1], tx: +p[2] });
+					}
+				}
+				return out;
+			};
+			return {
+				m15: parseFile('/tmp/minimal-traffic-15m.csv'),
+				d1: parseFile('/tmp/minimal-traffic-day.csv')
+			};
+		}
+	},
+
+	probe: {
+		call: function() {
+			let wan = getWanInfo();
+			let latency = -1;
+			if (wan.gateway && wan.gateway != '-') {
+				let out = runCmd(`ping -c 1 -W 1 ${wan.gateway} 2>/dev/null`);
+				let m = match(out, /time=([0-9.]+)/);
+				if (m) latency = +m[1];
+			}
+			let natType = '公网直连';
+			let natGood = true;
+			let ip = wan.ip4 || '';
+			if (match(ip, /^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\./)) {
+				natType = '运营商 CGNAT';
+				natGood = false;
+			} else if (match(ip, /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)/)) {
+				natType = '内网 NAT';
+				natGood = false;
+			} else if (ip == '-' || ip == '') {
+				natType = '未拨号';
+				natGood = false;
+			}
+			return {
+				gateway_ms: latency,
+				nat_type: natType,
+				nat_good: natGood,
+				checked_at: time()
+			};
+		}
+	}
+};
+
+return { 'luci.minimal': methods };

@@ -1,0 +1,10 @@
+{
+	"luci-app-minimal-home": {
+		"description": "Grant read access to Minimal Home dashboard metrics",
+		"read": {
+			"ubus": {
+				"luci.minimal": [ "status", "history", "probe" ]
+			}
+		}
+	}
+}

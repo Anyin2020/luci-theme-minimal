@@ -1,0 +1,68 @@
+#!/bin/sh
+# Ultra-lightweight RAM-only WAN traffic collector for R3P (zero flash writes)
+
+FILE_15M="/tmp/minimal-traffic-15m.csv"
+FILE_DAY="/tmp/minimal-traffic-day.csv"
+INTERVAL=5
+MAX_15M=180
+MAX_DAY=288
+
+get_wan_dev() {
+	if [ -d /sys/class/net/pppoe-wan/statistics ]; then
+		echo "pppoe-wan"
+	else
+		echo "wan"
+	fi
+}
+
+DEV=$(get_wan_dev)
+PREV_RX=$(cat "/sys/class/net/$DEV/statistics/rx_bytes" 2>/dev/null || echo 0)
+PREV_TX=$(cat "/sys/class/net/$DEV/statistics/tx_bytes" 2>/dev/null || echo 0)
+PREV_TS=$(date +%s)
+
+DAY_SUM_RX=0
+DAY_SUM_TX=0
+DAY_CNT=0
+
+while true; do
+	sleep "$INTERVAL"
+	DEV=$(get_wan_dev)
+	CUR_RX=$(cat "/sys/class/net/$DEV/statistics/rx_bytes" 2>/dev/null || echo 0)
+	CUR_TX=$(cat "/sys/class/net/$DEV/statistics/tx_bytes" 2>/dev/null || echo 0)
+	CUR_TS=$(date +%s)
+
+	DT=$((CUR_TS - PREV_TS))
+	[ "$DT" -le 0 ] && DT=$INTERVAL
+
+	DRX=$((CUR_RX - PREV_RX))
+	DTX=$((CUR_TX - PREV_TX))
+	[ "$DRX" -lt 0 ] && DRX=0
+	[ "$DTX" -lt 0 ] && DTX=0
+
+	# Mbps with 2 decimals (using awk)
+	LINE=$(awk -v ts="$CUR_TS" -v drx="$DRX" -v dtx="$DTX" -v dt="$DT" 'BEGIN {
+		printf "%d,%.2f,%.2f\n", ts, (drx * 8) / (dt * 1000000), (dtx * 8) / (dt * 1000000)
+	}')
+	echo "$LINE" >> "$FILE_15M"
+	tail -n "$MAX_15M" "$FILE_15M" > "${FILE_15M}.tmp" && mv "${FILE_15M}.tmp" "$FILE_15M"
+
+	DAY_SUM_RX=$((DAY_SUM_RX + DRX))
+	DAY_SUM_TX=$((DAY_SUM_TX + DTX))
+	DAY_CNT=$((DAY_CNT + 1))
+
+	# Every 60 samples (5 min) append to 24h ring buffer
+	if [ "$DAY_CNT" -ge 60 ]; then
+		DLINE=$(awk -v ts="$CUR_TS" -v drx="$DAY_SUM_RX" -v dtx="$DAY_SUM_TX" -v dt="$((DAY_CNT * INTERVAL))" 'BEGIN {
+			printf "%d,%.2f,%.2f\n", ts, (drx * 8) / (dt * 1000000), (dtx * 8) / (dt * 1000000)
+		}')
+		echo "$DLINE" >> "$FILE_DAY"
+		tail -n "$MAX_DAY" "$FILE_DAY" > "${FILE_DAY}.tmp" && mv "${FILE_DAY}.tmp" "$FILE_DAY"
+		DAY_SUM_RX=0
+		DAY_SUM_TX=0
+		DAY_CNT=0
+	fi
+
+	PREV_RX=$CUR_RX
+	PREV_TX=$CUR_TX
+	PREV_TS=$CUR_TS
+done

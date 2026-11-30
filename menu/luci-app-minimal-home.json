@@ -1,0 +1,13 @@
+{
+	"admin/home": {
+		"title": "主页",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "minimal/home"
+		},
+		"depends": {
+			"acl": [ "luci-app-minimal-home" ]
+		}
+	}
+}
