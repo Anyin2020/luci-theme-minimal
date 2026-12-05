@@ -1,6 +1,7 @@
 'use strict';
 
 import { readfile, popen, glob } from 'fs';
+import { cursor } from 'uci';
 
 function trim(s) {
 	return s ? replace(s, /^\s+|\s+$/g, '') : '';
@@ -95,10 +96,32 @@ function getPorts() {
 function parseWifiAssoc(dev) {
 	let out = runCmd(`iwinfo ${dev} assoclist 2>/dev/null`);
 	let map = {};
+	let curMac = null;
 	for (let line in split(out, '\n')) {
 		let m = match(line, /^([0-9A-Fa-f:]{17})\s+(-?\d+)\s+dBm/);
 		if (m) {
-			map[lc(m[1])] = +m[2];
+			let mSnr = match(line, /\(SNR\s+(-?\d+)\)/);
+			let mAgo = match(line, /(\d+)\s+ms\s+ago/);
+			curMac = lc(m[1]);
+			map[curMac] = {
+				signal: +m[2],
+				snr: mSnr ? +mSnr[1] : 0,
+				inactive_ms: mAgo ? +mAgo[1] : 0,
+				rx_mbps: 0,
+				tx_mbps: 0
+			};
+			continue;
+		}
+		if (!curMac) continue;
+		let mRx = match(line, /^\s*RX:\s+([0-9.]+)\s+MBit\/s/);
+		if (mRx) {
+			map[curMac].rx_mbps = +mRx[1];
+			continue;
+		}
+		let mTx = match(line, /^\s*TX:\s+([0-9.]+)\s+MBit\/s/);
+		if (mTx) {
+			map[curMac].tx_mbps = +mTx[1];
+			continue;
 		}
 	}
 	return map;
@@ -140,10 +163,39 @@ function getWireless(assoc5, assoc24) {
 	return res;
 }
 
+function getStaticHosts() {
+	let byMac = {};
+	let byIp = {};
+	let uci = cursor();
+	uci.foreach('dhcp', 'host', function(s) {
+		let macList = [];
+		if (type(s.mac) == 'array') {
+			macList = s.mac;
+		} else if (type(s.mac) == 'string' && trim(s.mac) != '') {
+			macList = split(trim(s.mac), /\s+/);
+		}
+		let ip = s.ip ? trim(s.ip) : '';
+		let name = s.name ? trim(s.name) : '';
+		for (let rawMac in macList) {
+			let mac = lc(trim(rawMac));
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) continue;
+			byMac[mac] = {
+				section: s['.name'],
+				ip: ip,
+				name: name
+			};
+		}
+		if (ip != '' && !byIp[ip]) {
+			byIp[ip] = name || ip;
+		}
+	});
+	return { byMac: byMac, byIp: byIp };
+}
+
 function getClients(assoc5, assoc24) {
 	let wifiMap = {};
-	for (let mac, sig in assoc5) wifiMap[mac] = { band: '5 GHz', signal: sig };
-	for (let mac, sig in assoc24) wifiMap[mac] = { band: '2.4 GHz', signal: sig };
+	for (let mac, info in assoc5) wifiMap[mac] = { band: '5 GHz', info: info };
+	for (let mac, info in assoc24) wifiMap[mac] = { band: '2.4 GHz', info: info };
 
 	let arpOnline = {};
 	let neighOut = runCmd('ip -4 neigh show dev br-lan 2>/dev/null');
@@ -158,25 +210,40 @@ function getClients(assoc5, assoc24) {
 		}
 	}
 
+	let statics = getStaticHosts();
+	let staticByMac = statics.byMac;
+	let now = time();
 	let seen = {};
 	let clients = [];
 	let leases = readfile('/tmp/dhcp.leases') || '';
 	for (let line in split(leases, '\n')) {
 		let parts = split(trim(line), /\s+/);
 		if (length(parts) < 4) continue;
+		let expires = +parts[0];
+		let leaseRem = expires > now ? (expires - now) : 0;
 		let mac = lc(parts[1]);
 		let ip = parts[2];
-		let host = (parts[3] && parts[3] != '*') ? parts[3] : ip;
+		let stEntry = staticByMac[mac];
+		let host = (parts[3] && parts[3] != '*') ? parts[3] : ((stEntry && stEntry.name) ? stEntry.name : ip);
 		seen[mac] = true;
 		let wf = wifiMap[mac];
 		let arp = arpOnline[mac];
 		let online = wf ? true : (arp ? arp.reachable : false);
+		let wfInfo = wf ? wf.info : null;
 		push(clients, {
 			name: host,
 			ip: ip,
 			mac: mac,
 			conn: wf ? wf.band : '有线',
-			detail: wf ? `${wf.signal} dBm` : (online ? '有线活跃' : '已离线'),
+			detail: wfInfo ? `${wfInfo.signal} dBm` : (online ? '有线活跃' : '已离线'),
+			signal: wfInfo ? wfInfo.signal : 0,
+			snr: wfInfo ? wfInfo.snr : 0,
+			rx_mbps: wfInfo ? wfInfo.rx_mbps : 0,
+			tx_mbps: wfInfo ? wfInfo.tx_mbps : 0,
+			lease_rem: leaseRem,
+			is_static: stEntry ? true : false,
+			static_ip: stEntry ? stEntry.ip : '',
+			static_name: stEntry ? stEntry.name : '',
 			online: online
 		});
 	}
@@ -184,12 +251,22 @@ function getClients(assoc5, assoc24) {
 	for (let mac, arp in arpOnline) {
 		if (seen[mac] || !arp.reachable) continue;
 		let wf = wifiMap[mac];
+		let wfInfo = wf ? wf.info : null;
+		let stEntry = staticByMac[mac];
 		push(clients, {
-			name: arp.ip,
+			name: (stEntry && stEntry.name) ? stEntry.name : arp.ip,
 			ip: arp.ip,
 			mac: mac,
 			conn: wf ? wf.band : '有线',
-			detail: wf ? `${wf.signal} dBm` : '有线活跃',
+			detail: wfInfo ? `${wfInfo.signal} dBm` : '有线活跃',
+			signal: wfInfo ? wfInfo.signal : 0,
+			snr: wfInfo ? wfInfo.snr : 0,
+			rx_mbps: wfInfo ? wfInfo.rx_mbps : 0,
+			tx_mbps: wfInfo ? wfInfo.tx_mbps : 0,
+			lease_rem: 0,
+			is_static: stEntry ? true : false,
+			static_ip: stEntry ? stEntry.ip : '',
+			static_name: stEntry ? stEntry.name : '',
 			online: true
 		});
 	}
@@ -324,6 +401,188 @@ const methods = {
 				nat_good: natGood,
 				checked_at: time()
 			};
+		}
+	},
+
+	connections: {
+		call: function() {
+			let ipToName = {};
+			let statics = getStaticHosts();
+			for (let ip, nm in statics.byIp) {
+				if (nm && nm != ip) ipToName[ip] = nm;
+			}
+			let leases = readfile('/tmp/dhcp.leases') || '';
+			for (let line in split(leases, '\n')) {
+				let p = split(trim(line), /\s+/);
+				if (length(p) >= 4 && p[3] && p[3] != '*') {
+					ipToName[p[2]] = p[3];
+				}
+			}
+
+			let raw = readfile('/proc/net/nf_conntrack') || '';
+			let counts = {};
+			let priorityItems = [];
+			let otherItems = [];
+			let total = 0;
+
+			for (let line in split(raw, '\n')) {
+				let t = trim(line);
+				if (!t) continue;
+				let mHdr = match(t, /^(ipv[46])\s+\d+\s+(\S+)\s+\d+\s+\d+\s+(.+)$/);
+				if (!mHdr) continue;
+
+				let proto = lc(mHdr[2]);
+				let rest = mHdr[3];
+				let mSt = match(rest, /^([A-Z_]+)\s+/);
+				let state = mSt ? mSt[1] : '';
+				let mTuple = match(rest, /src=(\S+)\s+dst=(\S+)/);
+				if (!mTuple) continue;
+				let mPort = match(rest, /sport=(\d+)\s+dport=(\d+)/);
+
+				let src = mTuple[1];
+				let dst = mTuple[2];
+				let sport = mPort ? mPort[1] : '';
+				let dport = mPort ? mPort[2] : '';
+				total++;
+
+				if (src != '127.0.0.1' && src != '::1') {
+					counts[src] = (counts[src] || 0) + 1;
+				}
+
+				let item = {
+					proto: proto,
+					state: state,
+					src: src,
+					sport: sport,
+					dst: dst,
+					dport: dport,
+					client_name: ipToName[src] || ''
+				};
+
+				if (src == '127.0.0.1' || src == '::1') continue;
+				if (state == 'ESTABLISHED' || index(src, '192.168.') == 0) {
+					if (length(priorityItems) < 500) push(priorityItems, item);
+				} else {
+					if (length(otherItems) < 500) push(otherItems, item);
+				}
+			}
+
+			let items = priorityItems;
+			let truncated = (length(priorityItems) + length(otherItems)) > 500 || total > 500;
+			if (length(items) < 500) {
+				for (let it in otherItems) {
+					push(items, it);
+					if (length(items) >= 500) break;
+				}
+			}
+
+			let byClient = [];
+			for (let ip, cnt in counts) {
+				push(byClient, {
+					ip: ip,
+					name: ipToName[ip] || ip,
+					count: cnt
+				});
+			}
+			sort(byClient, (a, b) => b.count - a.count);
+			if (length(byClient) > 30) byClient = slice(byClient, 0, 30);
+
+			return {
+				total: total,
+				truncated: truncated,
+				by_client: byClient,
+				items: items,
+				ts: time()
+			};
+		}
+	},
+
+	set_static_ip: {
+		args: { action: 'string', mac: 'string', ip: 'string', name: 'string' },
+		call: function(req) {
+			let args = req.args || {};
+			let action = trim(args.action || '');
+			let mac = lc(trim(args.mac || ''));
+			let ip = trim(args.ip || '');
+			let name = trim(args.name || '');
+
+			if (action != 'set' && action != 'remove') {
+				return { ok: false, error: '不支持的操作类型' };
+			}
+			if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) {
+				return { ok: false, error: 'MAC 地址格式无效' };
+			}
+
+			let uci = cursor();
+
+			if (action == 'set') {
+				let mIp = match(ip, /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+				if (!mIp) {
+					return { ok: false, error: 'IPv4 地址格式无效' };
+				}
+				let o1 = +mIp[1], o2 = +mIp[2], o3 = +mIp[3], o4 = +mIp[4];
+				if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255 || o1 == 0 || o4 == 0 || o4 == 255) {
+					return { ok: false, error: 'IPv4 地址段超出有效范围' };
+				}
+				let lanIp = trim(uci.get('network', 'lan', 'ipaddr') || '192.168.1.1');
+				if (ip == lanIp) {
+					return { ok: false, error: '不能与路由器管理地址冲突' };
+				}
+				if (name != '' && !match(name, /^[A-Za-z0-9._-]{1,63}$/)) {
+					return { ok: false, error: '设备名称仅支持字母、数字、点、下划线和连字符（最多 63 字符）' };
+				}
+
+				let conflict = null;
+				let targetSec = null;
+				uci.foreach('dhcp', 'host', function(s) {
+					let sMacs = (type(s.mac) == 'array') ? s.mac : (s.mac ? split(trim(s.mac), /\s+/) : []);
+					let matchedMac = false;
+					for (let rm in sMacs) {
+						if (lc(trim(rm)) == mac) matchedMac = true;
+					}
+					if (matchedMac) {
+						if (!targetSec) targetSec = s['.name'];
+					} else if (s.ip && trim(s.ip) == ip) {
+						conflict = s.name ? trim(s.name) : trim(s.mac || '');
+					}
+				});
+
+				if (conflict != null) {
+					return { ok: false, error: `该 IP 已被设备「${conflict}」占用` };
+				}
+
+				if (!targetSec) {
+					targetSec = uci.add('dhcp', 'host');
+					uci.set('dhcp', targetSec, 'mac', mac);
+				}
+				uci.set('dhcp', targetSec, 'ip', ip);
+				if (name != '') {
+					uci.set('dhcp', targetSec, 'name', name);
+				} else {
+					uci.delete('dhcp', targetSec, 'name');
+				}
+				uci.commit('dhcp');
+				runCmd('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
+				return { ok: true, action: 'set', mac: mac, ip: ip, name: name };
+			}
+
+			// action == 'remove'
+			let toDel = [];
+			uci.foreach('dhcp', 'host', function(s) {
+				let sMacs = (type(s.mac) == 'array') ? s.mac : (s.mac ? split(trim(s.mac), /\s+/) : []);
+				for (let rm in sMacs) {
+					if (lc(trim(rm)) == mac) {
+						push(toDel, s['.name']);
+						break;
+					}
+				}
+			});
+			for (let sec in toDel) {
+				uci.delete('dhcp', sec);
+			}
+			uci.commit('dhcp');
+			runCmd('/etc/init.d/dnsmasq reload >/dev/null 2>&1');
+			return { ok: true, action: 'remove', mac: mac, removed: length(toDel) };
 		}
 	}
 };

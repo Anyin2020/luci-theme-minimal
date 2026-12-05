@@ -1,9 +1,14 @@
 {
 	"luci-app-minimal-home": {
-		"description": "Grant read access to Minimal Home dashboard metrics",
+		"description": "Grant access to Minimal Home dashboard metrics and static lease management",
 		"read": {
 			"ubus": {
-				"luci.minimal": [ "status", "history", "probe" ]
+				"luci.minimal": [ "status", "history", "probe", "connections" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.minimal": [ "set_static_ip" ]
 			}
 		}
 	}

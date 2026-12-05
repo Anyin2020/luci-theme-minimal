@@ -7,7 +7,35 @@
 var callStatus = rpc.declare({ object: 'luci.minimal', method: 'status', expect: {} });
 var callHistory = rpc.declare({ object: 'luci.minimal', method: 'history', expect: {} });
 var callProbe = rpc.declare({ object: 'luci.minimal', method: 'probe', expect: {} });
+var callConnections = rpc.declare({ object: 'luci.minimal', method: 'connections', expect: {} });
+var callSetStaticIp = rpc.declare({ object: 'luci.minimal', method: 'set_static_ip', params: ['action', 'mac', 'ip', 'name'], expect: {} });
 var callReboot = rpc.declare({ object: 'system', method: 'reboot' });
+
+function escHtml(s) {
+	return String(s == null ? '' : s)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function fmtLease(sec) {
+	sec = Math.floor(sec || 0);
+	if (sec <= 0) return '无 / 已过期';
+	var h = Math.floor(sec / 3600);
+	var m = Math.floor((sec % 3600) / 60);
+	if (h > 0) return h + ' 小时 ' + m + ' 分';
+	return Math.max(1, m) + ' 分钟';
+}
+
+function signalQuality(dbm) {
+	if (!dbm) return { text: '-', cls: '' };
+	if (dbm >= -55) return { text: '极好', cls: 'good' };
+	if (dbm >= -67) return { text: '良好', cls: 'good' };
+	if (dbm >= -75) return { text: '一般', cls: 'warn' };
+	return { text: '较弱', cls: 'bad' };
+}
 
 function fmtRate(bps) {
 	if (!bps || bps < 0) return { val: '0', unit: 'Kbps' };
@@ -83,7 +111,12 @@ return view.extend({
 			range: 'm15',
 			clientFilter: 'online',
 			clientsExpanded: false,
-			liveSeries: []
+			liveSeries: [],
+			connData: null,
+			connProto: 'all',
+			connClientIp: 'all',
+			connQuery: '',
+			drawerMac: null
 		};
 
 		var root = E('div', { 'class': 'mh-root' });
@@ -94,6 +127,14 @@ return view.extend({
 		window.addEventListener('minimal-theme-change', function() {
 			self.renderChart();
 		});
+
+		this._escHandler = function(ev) {
+			if (ev.key === 'Escape') {
+				self.closeConnModal();
+				self.closeClientDrawer();
+			}
+		};
+		document.addEventListener('keydown', this._escHandler);
 
 		poll.add(L.bind(this.onPoll, this), 2);
 		return root;
@@ -131,7 +172,7 @@ return view.extend({
 			'    <div class="mh-kpi-sub"><span>WAN 实际发送速率</span><span id="mhSqmTag"></span></div>',
 			'  </div>',
 			'  <div class="mh-card">',
-			'    <div class="mh-kpi-lbl"><span>当前连接</span><a class="mh-clink" href="' + L.url('admin/status/realtime/connections') + '">查看明细 ›</a></div>',
+			'    <div class="mh-kpi-lbl"><span>当前连接</span><button type="button" class="mh-clink mh-link-btn" id="mhConnModalBtn">查看明细 ›</button></div>',
 			'    <div class="mh-kpi-val"><span id="mhConnCnt">0</span><span class="mh-conn-max" id="mhConnMax">/ 56,320</span></div>',
 			'    <div class="mh-kpi-sub"><div class="mh-bar"><div class="mh-bar-fill" id="mhConnBar" style="width:1%"></div></div><span id="mhConnPct">0%</span></div>',
 			'  </div>',
@@ -168,11 +209,11 @@ return view.extend({
 			'      <div class="mh-ctitle">上网信息</div>',
 			'      <span class="mh-pill-green" id="mhWanProto">● PPPoE</span>',
 			'    </div>',
-			'    <div class="mh-kv-row"><span class="mh-kv-k">WAN IPv4</span><span class="mh-kv-v" id="mhWanIp">-</span></div>',
+			'    <div class="mh-kv-row"><span class="mh-kv-k">WAN IPv4</span><span class="mh-kv-v mh-copyable" id="mhWanIp" title="点击复制">-</span></div>',
 			'    <div class="mh-kv-row"><span class="mh-kv-k">默认网关</span><span class="mh-kv-v" id="mhWanGw">-</span></div>',
 			'    <div class="mh-kv-row"><span class="mh-kv-k">网关延迟</span><span class="mh-pill-green" id="mhGwLat">-</span></div>',
 			'    <div class="mh-kv-row"><span class="mh-kv-k">DNS 架构</span><span class="mh-kv-v" id="mhDnsLabel">-</span></div>',
-			'    <div class="mh-kv-row"><span class="mh-kv-k">IPv6 前缀</span><span class="mh-kv-v" style="color:var(--teal)" id="mhIp6">-</span></div>',
+			'    <div class="mh-kv-row"><span class="mh-kv-k">IPv6 前缀</span><span class="mh-kv-v mh-copyable" style="color:var(--teal)" id="mhIp6" title="点击复制">-</span></div>',
 			'  </div>',
 			'</div>',
 
@@ -226,7 +267,53 @@ return view.extend({
 			'    <div style="font-size:11.5px;color:var(--text-muted);display:flex;gap:12px;"><span><i style="color:var(--green)">●</i> 已连接</span><span>● 未连接</span></div>',
 			'  </div>',
 			'  <div class="mh-ports-grid" id="mhPortsGrid"></div>',
-			'</div>'
+			'</div>',
+
+			'<div class="mh-modal-backdrop" id="mhConnModal">',
+			'  <div class="mh-modal" role="dialog" aria-modal="true" aria-label="实时连接明细">',
+			'    <div class="mh-modal-head">',
+			'      <div><div class="mh-ctitle">实时连接明细</div><div class="mh-modal-sub" id="mhConnModalSub">加载中...</div></div>',
+			'      <div style="display:flex;align-items:center;gap:8px;">',
+			'        <button type="button" class="mh-tiny-btn" id="mhConnRefreshBtn">↻ 刷新</button>',
+			'        <button type="button" class="mh-close-btn" id="mhConnCloseBtn" aria-label="关闭">✕</button>',
+			'      </div>',
+			'    </div>',
+			'    <div class="mh-conn-toolbar">',
+			'      <div class="mh-seg" id="mhConnProtoSeg">',
+			'        <button type="button" class="active" data-p="all">全部</button>',
+			'        <button type="button" data-p="tcp">TCP</button>',
+			'        <button type="button" data-p="udp">UDP</button>',
+			'      </div>',
+			'      <input type="text" class="mh-conn-search" id="mhConnSearch" placeholder="搜索设备名 / IP / 端口...">',
+			'    </div>',
+			'    <div class="mh-conn-chips" id="mhConnChips"></div>',
+			'    <div class="mh-conn-table-wrap">',
+			'      <table class="mh-ctable mh-conn-table">',
+			'        <thead><tr><th>协议 / 状态</th><th>源设备 / 地址</th><th>目标地址</th></tr></thead>',
+			'        <tbody id="mhConnTbody"></tbody>',
+			'      </table>',
+			'    </div>',
+			'    <div class="mh-modal-foot">',
+			'      <span id="mhConnTruncHint" style="font-size:11.5px;color:var(--text-muted);"></span>',
+			'      <a class="mh-clink" href="' + L.url('admin/status/realtime/connections') + '">打开原生连接页 ›</a>',
+			'    </div>',
+			'  </div>',
+			'</div>',
+
+			'<div class="mh-drawer-backdrop" id="mhDrawerBackdrop">',
+			'  <aside class="mh-drawer" id="mhClientDrawer" role="dialog" aria-modal="true" aria-label="客户端详情">',
+			'    <div class="mh-drawer-head">',
+			'      <div class="mh-dev">',
+			'        <div class="mh-dev-ico" id="mhDrwIcon"></div>',
+			'        <div><div class="mh-dev-name" id="mhDrwTitle" style="font-size:14.5px;">-</div><div class="mh-dev-ip" id="mhDrwSub">-</div></div>',
+			'      </div>',
+			'      <button type="button" class="mh-close-btn" id="mhDrwCloseBtn" aria-label="关闭">✕</button>',
+			'    </div>',
+			'    <div class="mh-drawer-body" id="mhDrwBody"></div>',
+			'  </aside>',
+			'</div>',
+
+			'<div class="mh-toast" id="mhToast"></div>'
 		].join('');
 
 		// Place LuCI indicators (e.g. 刷新) inline to the left of 重启路由器
@@ -289,6 +376,63 @@ return view.extend({
 		root.querySelector('#mhExpandBtn').addEventListener('click', function() {
 			self.state.clientsExpanded = !self.state.clientsExpanded;
 			self.renderClients();
+		});
+
+		// Click-to-copy on WAN IP & IPv6 prefix
+		['#mhWanIp', '#mhIp6'].forEach(function(sel) {
+			var el = root.querySelector(sel);
+			if (!el) return;
+			el.addEventListener('click', function() {
+				var txt = (el.textContent || '').trim();
+				if (!txt || txt === '-' || txt === '未获取') return;
+				self.copyText(txt, sel === '#mhIp6' ? 'IPv6 前缀' : 'WAN IPv4');
+			});
+		});
+
+		// Connections modal bindings
+		root.querySelector('#mhConnModalBtn').addEventListener('click', function() {
+			self.openConnModal();
+		});
+		root.querySelector('#mhConnCloseBtn').addEventListener('click', function() {
+			self.closeConnModal();
+		});
+		root.querySelector('#mhConnModal').addEventListener('click', function(ev) {
+			if (ev.target === ev.currentTarget) self.closeConnModal();
+		});
+		root.querySelector('#mhConnRefreshBtn').addEventListener('click', function() {
+			self.loadConnections();
+		});
+		root.querySelectorAll('#mhConnProtoSeg button').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				self.state.connProto = btn.getAttribute('data-p');
+				root.querySelectorAll('#mhConnProtoSeg button').forEach(function(b) {
+					b.classList.toggle('active', b === btn);
+				});
+				self.renderConnModal();
+			});
+		});
+		root.querySelector('#mhConnSearch').addEventListener('input', function(ev) {
+			self.state.connQuery = (ev.target.value || '').trim().toLowerCase();
+			self.renderConnModal();
+		});
+		root.querySelector('#mhConnChips').addEventListener('click', function(ev) {
+			var chip = ev.target.closest ? ev.target.closest('[data-ip]') : null;
+			if (!chip) return;
+			self.state.connClientIp = chip.getAttribute('data-ip');
+			self.renderConnModal();
+		});
+
+		// Client drawer bindings
+		root.querySelector('#mhClientBody').addEventListener('click', function(ev) {
+			var tr = ev.target.closest ? ev.target.closest('tr[data-mac]') : null;
+			if (!tr) return;
+			self.openClientDrawer(tr.getAttribute('data-mac'));
+		});
+		root.querySelector('#mhDrwCloseBtn').addEventListener('click', function() {
+			self.closeClientDrawer();
+		});
+		root.querySelector('#mhDrawerBackdrop').addEventListener('click', function(ev) {
+			if (ev.target === ev.currentTarget) self.closeClientDrawer();
 		});
 
 		var chartWrap = root.querySelector('#mhChartWrap');
@@ -455,10 +599,10 @@ return view.extend({
 		var wf = s.wireless || [];
 		r.querySelector('#mhWifiList').innerHTML = wf.map(function(w) {
 			var cls = w.band === '5G' ? 'mh-band-5g' : 'mh-band-24g';
-			return '<div class="mh-wifi-item"><div style="display:flex;align-items:center;gap:10px;"><div class="mh-band ' + cls + '">' + w.band +
-				'</div><div><div style="font-weight:700;font-size:12.5px;">' + w.ssid + ' <span style="font-size:10.5px;color:var(--text-muted);font-weight:500;">' + w.encryption + '</span></div>' +
-				'<div style="font-size:11px;color:var(--text-muted);">信道 ' + w.channel + ' · ' + w.mode + ' · ' + w.width + '</div></div></div>' +
-				'<div style="font-weight:700;font-size:12.5px;">' + w.clients + ' 台</div></div>';
+			return '<div class="mh-wifi-item"><div style="display:flex;align-items:center;gap:10px;"><div class="mh-band ' + cls + '">' + escHtml(w.band) +
+				'</div><div><div style="font-weight:700;font-size:12.5px;">' + escHtml(w.ssid) + ' <span style="font-size:10.5px;color:var(--text-muted);font-weight:500;">' + escHtml(w.encryption) + '</span></div>' +
+				'<div style="font-size:11px;color:var(--text-muted);">信道 ' + escHtml(w.channel) + ' · ' + escHtml(w.mode) + ' · ' + escHtml(w.width) + '</div></div></div>' +
+				'<div style="font-weight:700;font-size:12.5px;">' + escHtml(w.clients) + ' 台</div></div>';
 		}).join('');
 
 		// Ports
@@ -467,11 +611,280 @@ return view.extend({
 		r.querySelector('#mhPortSummary').textContent = '已连接 ' + upPorts + ' / ' + ports.length;
 		r.querySelector('#mhPortsGrid').innerHTML = ports.map(function(p) {
 			return '<div class="mh-port' + (p.up ? ' up' : '') + '"><div class="mh-port-ico">' + portIconHtml(p.type) +
-				'</div><div><div style="font-size:12px;font-weight:700;line-height:1.2;">' + p.name + '</div><div class="mh-port-spd">' + p.speed + '</div></div></div>';
+				'</div><div><div style="font-size:12px;font-weight:700;line-height:1.2;">' + escHtml(p.name) + '</div><div class="mh-port-spd">' + escHtml(p.speed) + '</div></div></div>';
 		}).join('');
 
 		this.renderClients();
 		this.renderChart();
+		if (this.state.drawerMac) this.updateDrawerHeaderOnly();
+	},
+
+	showToast: function(msg) {
+		var toast = this.rootEl && this.rootEl.querySelector('#mhToast');
+		if (!toast) return;
+		toast.textContent = msg;
+		toast.classList.add('show');
+		clearTimeout(this._toastTimer);
+		this._toastTimer = setTimeout(function() {
+			toast.classList.remove('show');
+		}, 1800);
+	},
+
+	copyText: function(text, label) {
+		var self = this;
+		var done = function() {
+			self.showToast('已复制' + (label ? ' ' + label : '') + '：' + text);
+		};
+		if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+			navigator.clipboard.writeText(text).then(done).catch(function() {
+				self.fallbackCopy(text, done);
+			});
+		} else {
+			this.fallbackCopy(text, done);
+		}
+	},
+
+	fallbackCopy: function(text, cb) {
+		var ta = document.createElement('textarea');
+		ta.value = text;
+		ta.style.position = 'fixed';
+		ta.style.left = '-9999px';
+		ta.style.top = '0';
+		document.body.appendChild(ta);
+		ta.focus();
+		ta.select();
+		try {
+			if (document.execCommand('copy') && cb) cb();
+		} catch (e) {}
+		document.body.removeChild(ta);
+	},
+
+	openConnModal: function() {
+		var modal = this.rootEl.querySelector('#mhConnModal');
+		if (!modal) return;
+		this.state.connClientIp = 'all';
+		this.state.connProto = 'all';
+		this.state.connQuery = '';
+		this.rootEl.querySelector('#mhConnSearch').value = '';
+		this.rootEl.querySelectorAll('#mhConnProtoSeg button').forEach(function(b) {
+			b.classList.toggle('active', b.getAttribute('data-p') === 'all');
+		});
+		modal.classList.add('open');
+		this.loadConnections();
+	},
+
+	closeConnModal: function() {
+		var modal = this.rootEl && this.rootEl.querySelector('#mhConnModal');
+		if (modal) modal.classList.remove('open');
+	},
+
+	loadConnections: function() {
+		var self = this;
+		var sub = this.rootEl.querySelector('#mhConnModalSub');
+		if (sub) sub.textContent = '正在读取内核连接表...';
+		callConnections().then(function(res) {
+			self.state.connData = res || { total: 0, by_client: [], items: [], truncated: false };
+			self.renderConnModal();
+		}).catch(function() {
+			if (sub) sub.textContent = '读取连接表失败';
+		});
+	},
+
+	renderConnModal: function() {
+		var d = this.state.connData;
+		if (!d) return;
+		var r = this.rootEl;
+		var sub = r.querySelector('#mhConnModalSub');
+		var chipsEl = r.querySelector('#mhConnChips');
+		var tbody = r.querySelector('#mhConnTbody');
+		var truncEl = r.querySelector('#mhConnTruncHint');
+
+		var proto = this.state.connProto;
+		var cip = this.state.connClientIp;
+		var q = this.state.connQuery;
+
+		var byClient = d.by_client || [];
+		var chipHtml = '<button type="button" class="mh-chip' + (cip === 'all' ? ' active' : '') + '" data-ip="all">全部终端</button>';
+		for (var i = 0; i < byClient.length; i++) {
+			var c = byClient[i];
+			chipHtml += '<button type="button" class="mh-chip' + (cip === c.ip ? ' active' : '') + '" data-ip="' + escHtml(c.ip) + '">' +
+				escHtml(c.name) + ' <span>' + c.count + '</span></button>';
+		}
+		chipsEl.innerHTML = chipHtml;
+
+		var items = (d.items || []).filter(function(it) {
+			if (proto !== 'all' && it.proto !== proto) return false;
+			if (cip !== 'all' && it.src !== cip && it.dst !== cip) return false;
+			if (q) {
+				var hay = ((it.client_name || '') + ' ' + it.src + ':' + it.sport + ' ' + it.dst + ':' + it.dport + ' ' + it.proto + ' ' + it.state).toLowerCase();
+				if (hay.indexOf(q) === -1) return false;
+			}
+			return true;
+		});
+
+		sub.textContent = '总活动跟踪 ' + (d.total || 0).toLocaleString() + ' 条 · 当前筛选 ' + items.length + ' 条';
+		truncEl.textContent = d.truncated ? '为保持路由器流畅，明细最多展示前 500 条高优先连接' : '按需读取 · 零后台常驻开销';
+
+		if (!items.length) {
+			tbody.innerHTML = '<tr><td colspan="3" style="text-align:center;color:var(--text-muted);padding:20px;">没有匹配的连接记录</td></tr>';
+			return;
+		}
+
+		tbody.innerHTML = items.slice(0, 250).map(function(it) {
+			var pCls = it.proto === 'tcp' ? 'mh-proto-tcp' : (it.proto === 'udp' ? 'mh-proto-udp' : 'mh-proto-other');
+			var stTxt = it.state ? (' <span class="mh-conn-st">' + escHtml(it.state) + '</span>') : '';
+			var srcAddr = escHtml(it.src) + (it.sport ? (':' + escHtml(it.sport)) : '');
+			var dstAddr = escHtml(it.dst) + (it.dport ? (':' + escHtml(it.dport)) : '');
+			var cli = it.client_name ? ('<div class="mh-conn-cname">' + escHtml(it.client_name) + '</div>') : '';
+			return '<tr>' +
+				'<td><span class="mh-proto ' + pCls + '">' + escHtml((it.proto || '').toUpperCase()) + '</span>' + stTxt + '</td>' +
+				'<td>' + cli + '<div class="mh-mono">' + srcAddr + '</div></td>' +
+				'<td class="mh-mono">' + dstAddr + '</td>' +
+				'</tr>';
+		}).join('');
+	},
+
+	findClientByMac: function(mac) {
+		var all = (this.state.status && this.state.status.clients) || [];
+		for (var i = 0; i < all.length; i++) {
+			if (all[i].mac === mac) return all[i];
+		}
+		return null;
+	},
+
+	updateDrawerHeaderOnly: function() {
+		var c = this.findClientByMac(this.state.drawerMac);
+		if (!c) return;
+		var titleEl = this.rootEl.querySelector('#mhDrwTitle');
+		var subEl = this.rootEl.querySelector('#mhDrwSub');
+		if (titleEl) titleEl.textContent = c.name || c.ip;
+		if (subEl) subEl.textContent = (c.online ? '在线' : '离线') + ' · ' + c.conn + (c.is_static ? ' · 已绑定静态 IP' : '');
+	},
+
+	openClientDrawer: function(mac) {
+		var self = this;
+		var c = this.findClientByMac(mac);
+		if (!c) return;
+		this.state.drawerMac = mac;
+
+		var r = this.rootEl;
+		r.querySelector('#mhDrwIcon').innerHTML = devIconHtml(c.conn);
+		this.updateDrawerHeaderOnly();
+
+		var sq = signalQuality(c.signal);
+		var isWifi = (c.conn === '5 GHz' || c.conn === '2.4 GHz');
+		var rateTxt = isWifi
+			? ((c.tx_mbps ? c.tx_mbps.toFixed(0) : '-') + ' / ' + (c.rx_mbps ? c.rx_mbps.toFixed(0) : '-') + ' Mbps')
+			: (c.online ? '千兆 / 百兆有线' : '-');
+		var sigTxt = isWifi && c.signal
+			? (c.signal + ' dBm · ' + sq.text + (c.snr ? (' (SNR ' + c.snr + ')') : ''))
+			: '-';
+
+		var defName = c.static_name || (c.name && c.name !== c.ip ? c.name.replace(/[^A-Za-z0-9._-]/g, '-') : '');
+		var defIp = c.static_ip || c.ip || '';
+
+		var body = r.querySelector('#mhDrwBody');
+		body.innerHTML = [
+			'<div class="mh-drw-sec">',
+			'  <div class="mh-drw-sec-title">连接与链路详情</div>',
+			'  <div class="mh-kv-row"><span class="mh-kv-k">当前 IPv4</span><span class="mh-kv-v mh-copyable" id="mhDrwCopyIp" title="点击复制">' + escHtml(c.ip) + '</span></div>',
+			'  <div class="mh-kv-row"><span class="mh-kv-k">MAC 地址</span><span class="mh-kv-v mh-copyable mh-mono" id="mhDrwCopyMac" title="点击复制">' + escHtml(c.mac.toUpperCase()) + '</span></div>',
+			'  <div class="mh-kv-row"><span class="mh-kv-k">接入方式</span><span class="mh-kv-v">' + escHtml(c.conn) + '</span></div>',
+			(isWifi ? ('  <div class="mh-kv-row"><span class="mh-kv-k">信号质量</span><span class="mh-kv-v">' + escHtml(sigTxt) + '</span></div>') : ''),
+			'  <div class="mh-kv-row"><span class="mh-kv-k">协商速率 (TX/RX)</span><span class="mh-kv-v">' + escHtml(rateTxt) + '</span></div>',
+			'  <div class="mh-kv-row"><span class="mh-kv-k">DHCP 剩余租期</span><span class="mh-kv-v">' + escHtml(fmtLease(c.lease_rem)) + '</span></div>',
+			'</div>',
+
+			'<div class="mh-drw-sec">',
+			'  <div class="mh-drw-sec-title">静态 IP 分配（DHCP 绑定）</div>',
+			'  <div class="mh-drw-form">',
+			'    <label class="mh-drw-label">设备备注名称（仅支持字母、数字、._-）</label>',
+			'    <input type="text" class="mh-drw-input" id="mhDrwNameIn" maxlength="63" placeholder="例如 My-iPhone" value="' + escHtml(defName) + '">',
+			'    <label class="mh-drw-label">固定 IPv4 地址</label>',
+			'    <input type="text" class="mh-drw-input mh-mono" id="mhDrwIpIn" placeholder="例如 192.168.1.50" value="' + escHtml(defIp) + '">',
+			'    <div class="mh-drw-err" id="mhDrwErr"></div>',
+			'    <div class="mh-drw-actions">',
+			'      <button type="button" class="btn cbi-button-apply" id="mhDrwSaveBtn">保存静态 IP</button>',
+			(c.is_static ? '      <button type="button" class="btn cbi-button-negative" id="mhDrwUnbindBtn">解除绑定</button>' : ''),
+			'    </div>',
+			'    <div class="mh-drw-hint">仅修改 /etc/config/dhcp 并温和重载 dnsmasq，不会中断当前网络连接。</div>',
+			'  </div>',
+			'</div>'
+		].join('');
+
+		body.querySelector('#mhDrwCopyIp').addEventListener('click', function() {
+			self.copyText(c.ip, '设备 IP');
+		});
+		body.querySelector('#mhDrwCopyMac').addEventListener('click', function() {
+			self.copyText(c.mac.toUpperCase(), 'MAC 地址');
+		});
+
+		var errBox = body.querySelector('#mhDrwErr');
+		var saveBtn = body.querySelector('#mhDrwSaveBtn');
+		saveBtn.addEventListener('click', function() {
+			var newName = (body.querySelector('#mhDrwNameIn').value || '').trim();
+			var newIp = (body.querySelector('#mhDrwIpIn').value || '').trim();
+			errBox.textContent = '';
+			saveBtn.disabled = true;
+			saveBtn.textContent = '保存中...';
+			callSetStaticIp('set', c.mac, newIp, newName).then(function(res) {
+				saveBtn.disabled = false;
+				saveBtn.textContent = '保存静态 IP';
+				if (res && res.ok) {
+					self.showToast('静态 IP 已保存：' + newIp);
+					callStatus().then(function(st) {
+						if (st) {
+							self.state.status = st;
+							self.updateView();
+							self.openClientDrawer(c.mac);
+						}
+					});
+				} else {
+					errBox.textContent = (res && res.error) ? res.error : '保存失败，请检查输入格式';
+				}
+			}).catch(function() {
+				saveBtn.disabled = false;
+				saveBtn.textContent = '保存静态 IP';
+				errBox.textContent = '请求失败，请检查路由器连接或权限';
+			});
+		});
+
+		var unbindBtn = body.querySelector('#mhDrwUnbindBtn');
+		if (unbindBtn) {
+			unbindBtn.addEventListener('click', function() {
+				errBox.textContent = '';
+				unbindBtn.disabled = true;
+				unbindBtn.textContent = '解除中...';
+				callSetStaticIp('remove', c.mac, '', '').then(function(res) {
+					unbindBtn.disabled = false;
+					unbindBtn.textContent = '解除绑定';
+					if (res && res.ok) {
+						self.showToast('已解除静态 IP 绑定');
+						callStatus().then(function(st) {
+							if (st) {
+								self.state.status = st;
+								self.updateView();
+								self.openClientDrawer(c.mac);
+							}
+						});
+					} else {
+						errBox.textContent = (res && res.error) ? res.error : '解除失败';
+					}
+				}).catch(function() {
+					unbindBtn.disabled = false;
+					unbindBtn.textContent = '解除绑定';
+					errBox.textContent = '请求失败';
+				});
+			});
+		}
+
+		r.querySelector('#mhDrawerBackdrop').classList.add('open');
+	},
+
+	closeClientDrawer: function() {
+		this.state.drawerMac = null;
+		var bd = this.rootEl && this.rootEl.querySelector('#mhDrawerBackdrop');
+		if (bd) bd.classList.remove('open');
 	},
 
 	renderClients: function() {
@@ -493,10 +906,15 @@ return view.extend({
 				var stPill = c.online
 					? '<span class="mh-pill-green">活跃</span>'
 					: '<span class="mh-pill-green" style="background:var(--bg-subtle);color:var(--text-muted);">离线</span>';
-				return '<tr>' +
-					'<td><div class="mh-dev"><div class="mh-dev-ico">' + devIconHtml(c.conn) + '</div><div><div class="mh-dev-name">' + c.name + '</div><div class="mh-dev-ip">' + c.ip + '</div></div></div></td>' +
-					'<td style="color:var(--text-secondary);font-size:12px;">' + c.conn + '</td>' +
-					'<td style="color:var(--text-secondary);font-weight:600;font-variant-numeric:tabular-nums;">' + c.detail + '</td>' +
+				var staticTag = c.is_static ? '<span class="mh-tag-static">静态</span>' : '';
+				var linkDet = c.detail;
+				if ((c.conn === '5 GHz' || c.conn === '2.4 GHz') && c.tx_mbps > 0) {
+					linkDet = c.detail + ' · ' + Math.round(c.tx_mbps) + 'M';
+				}
+				return '<tr class="mh-client-row" data-mac="' + escHtml(c.mac) + '" title="点击查看详情或分配静态 IP">' +
+					'<td><div class="mh-dev"><div class="mh-dev-ico">' + devIconHtml(c.conn) + '</div><div><div class="mh-dev-name">' + escHtml(c.name) + staticTag + '</div><div class="mh-dev-ip">' + escHtml(c.ip) + '</div></div></div></td>' +
+					'<td style="color:var(--text-secondary);font-size:12px;">' + escHtml(c.conn) + '</td>' +
+					'<td style="color:var(--text-secondary);font-weight:600;font-variant-numeric:tabular-nums;">' + escHtml(linkDet) + '</td>' +
 					'<td>' + stPill + '</td>' +
 					'</tr>';
 			}).join('');

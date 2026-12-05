@@ -24,8 +24,48 @@ function iconSvg(name) {
 return baseclass.extend({
 	__init__: function() {
 		this.initThemeToggle();
+		this.initSidebarCollapse();
 		this.initMobileDrawer();
 		ui.menu.load().then(L.bind(this.render, this));
+	},
+
+	initSidebarCollapse: function() {
+		var self = this;
+		var btn = document.getElementById('minimalCollapseBtn');
+		var closePopover = function() {
+			document.querySelectorAll('.minimal-nav-group.popover-open').forEach(function(el) {
+				el.classList.remove('popover-open');
+				var sub = el.querySelector('.minimal-submenu');
+				if (sub) {
+					sub.style.top = '';
+					sub.style.maxHeight = '';
+				}
+			});
+		};
+		this.closePopover = closePopover;
+
+		if (btn) {
+			btn.addEventListener('click', function() {
+				var cur = document.documentElement.getAttribute('data-sidebar') === 'collapsed';
+				var next = cur ? 'expanded' : 'collapsed';
+				if (next === 'collapsed') {
+					document.documentElement.setAttribute('data-sidebar', 'collapsed');
+				} else {
+					document.documentElement.removeAttribute('data-sidebar');
+				}
+				closePopover();
+				try { localStorage.setItem('minimal-sidebar', next); } catch (e) {}
+			});
+		}
+
+		document.addEventListener('click', function(ev) {
+			if (!ev.target.closest || !ev.target.closest('.minimal-sidebar')) {
+				closePopover();
+			}
+		});
+		document.addEventListener('keydown', function(ev) {
+			if (ev.key === 'Escape') closePopover();
+		});
 	},
 
 	initThemeToggle: function() {
@@ -113,10 +153,12 @@ return baseclass.extend({
 		var curTop = L.env.dispatchpath[1] || '';
 		var curSub = L.env.dispatchpath[2] || '';
 
+		var self = this;
 		for (var i = 0; i < children.length; i++) {
 			var item = children[i];
 			var subChildren = ui.menu.getChildren(item);
 			var isTopActive = (curTop === item.name);
+			var itemTitle = _(item.title);
 
 			if (subChildren.length > 0) {
 				var subUl = E('ul', { 'class': 'minimal-submenu' });
@@ -135,13 +177,30 @@ return baseclass.extend({
 					E('a', {
 						'class': 'minimal-nav-link' + (isTopActive ? ' active-parent' : ''),
 						'href': '#',
+						'title': itemTitle,
 						'click': function(ev) {
 							ev.preventDefault();
 							var parentLi = ev.currentTarget.parentNode;
-							parentLi.classList.toggle('open');
+							var isCollapsed = document.documentElement.getAttribute('data-sidebar') === 'collapsed' && window.innerWidth > 820;
+							if (isCollapsed) {
+								var wasOpen = parentLi.classList.contains('popover-open');
+								if (self.closePopover) self.closePopover();
+								if (!wasOpen) {
+									parentLi.classList.add('popover-open');
+									var sub = parentLi.querySelector('.minimal-submenu');
+									if (sub) {
+										var rect = ev.currentTarget.getBoundingClientRect();
+										var maxTop = Math.max(12, window.innerHeight - 280);
+										sub.style.top = Math.min(rect.top, maxTop) + 'px';
+										sub.style.maxHeight = Math.max(180, window.innerHeight - Math.min(rect.top, maxTop) - 16) + 'px';
+									}
+								}
+							} else {
+								parentLi.classList.toggle('open');
+							}
 						}
 					}, [
-						E('span', { 'class': 'minimal-nav-left' }, [ iconSvg(item.name), E('span', {}, [ _(item.title) ]) ]),
+						E('span', { 'class': 'minimal-nav-left' }, [ iconSvg(item.name), E('span', { 'class': 'minimal-nav-label' }, [ itemTitle ]) ]),
 						chev
 					]),
 					subUl
@@ -151,9 +210,10 @@ return baseclass.extend({
 				ul.appendChild(E('li', { 'class': 'minimal-nav-single' }, [
 					E('a', {
 						'class': 'minimal-nav-link' + (isTopActive ? ' active' : ''),
-						'href': L.url(url, item.name)
+						'href': L.url(url, item.name),
+						'title': itemTitle
 					}, [
-						E('span', { 'class': 'minimal-nav-left' }, [ iconSvg(item.name), E('span', {}, [ _(item.title) ]) ])
+						E('span', { 'class': 'minimal-nav-left' }, [ iconSvg(item.name), E('span', { 'class': 'minimal-nav-label' }, [ itemTitle ]) ])
 					])
 				]));
 			}
